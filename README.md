@@ -98,7 +98,7 @@ The kernel module is Rust. It needs:
 
 - the headers of the running kernel (Arch: `linux-rt-headers` for an RT
   kernel, or `linux-headers` otherwise), built with Rust support
-  (`CONFIG_RUST=y`; Arch's `linux` and `linux-rt` are);
+  (`CONFIG_RUST=y`; `zcat /proc/config.gz | grep CONFIG_RUST=` tells you);
 - the exact `rustc` that built that kernel: Rust has no stable ABI.
   `grep RUSTC_VERSION_TEXT /lib/modules/$(uname -r)/build/.config` shows which
   one; on Arch it is the `rust` package, not rustup;

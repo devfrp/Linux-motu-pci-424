@@ -90,7 +90,7 @@ If you just declined the dependency prompt, re-run and accept it (or pass -y)."
 require_rust_kernel() {
 	grep -q '^CONFIG_RUST=y' "$KBUILD/.config" 2>/dev/null || \
 		die "the running kernel ($KREL) has no Rust support (CONFIG_RUST), which the motu424 module needs.
-Boot a kernel built with Rust support (on Arch, linux and linux-rt are)."
+Boot a kernel built with Rust support (zcat /proc/config.gz | grep CONFIG_RUST= tells you)."
 	want=$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\(.*\)"/\1/p' "$KBUILD/.config")
 	got=$(rustc --version 2>/dev/null || true)
 	[ "$got" = "$want" ] || die "the module needs the rustc that built your kernel:

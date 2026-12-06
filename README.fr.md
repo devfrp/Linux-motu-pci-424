@@ -101,8 +101,8 @@ demande son mot de passe via le terminal comme d'habitude.
 Le module noyau est en Rust. Il faut :
 
 - les en-têtes du noyau en cours (Arch : `linux-rt-headers` pour un noyau RT,
-  sinon `linux-headers`), compilé avec le support Rust (`CONFIG_RUST=y` ; les
-  noyaux `linux` et `linux-rt` d'Arch le sont) ;
+  sinon `linux-headers`), compilé avec le support Rust (`CONFIG_RUST=y` ;
+  `zcat /proc/config.gz | grep CONFIG_RUST=` l'indique) ;
 - exactement le `rustc` qui a compilé ce noyau : Rust n'a pas d'ABI stable.
   `grep RUSTC_VERSION_TEXT /lib/modules/$(uname -r)/build/.config` indique
   lequel ; sous Arch c'est le paquet `rust`, pas rustup ;
