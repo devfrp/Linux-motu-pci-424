@@ -111,6 +111,9 @@ Le module noyau est en Rust. Il faut :
   `<sound/core.h>` et `<sound/pcm.h>` du noyau, avec les options que le noyau
   utilise pour ses propres interfaces.
 
+L'API Rust du noyau change à chaque version : le module est écrit pour
+**Linux 7.3**. Pour un noyau 7.2, utilisez le commit `55c5157`.
+
 `./install.sh` installe bindgen et vérifie le noyau et le compilateur avant de
 compiler. Les outils demandent Cargo, et `alsa-lib` pour `motu424-ctl`.
 

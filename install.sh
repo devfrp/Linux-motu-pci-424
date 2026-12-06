@@ -99,6 +99,9 @@ Boot a kernel built with Rust support (zcat /proc/config.gz | grep CONFIG_RUST= 
 Install that compiler (on Arch: the 'rust' package, which replaces rustup)."
 	have "${BINDGEN:-bindgen}" || die "bindgen not found: it generates the module's ALSA bindings.
 Install it (Arch: rust-bindgen; Debian/Ubuntu: bindgen; Fedora: bindgen-cli) with libclang."
+	# The kernel's Rust API changes every release; the module follows 7.3's.
+	kv=$(sed -n 's/^VERSION = //p; s/^PATCHLEVEL = //p' "$KBUILD/Makefile" | paste -sd.)
+	[ "$kv" = 7.3 ] || warn "the module is written for the Rust API of Linux 7.3; your kernel is $kv, so the build may fail (for 7.2, use commit 55c5157)"
 }
 
 # --------------------------------------------------------------- distro detect

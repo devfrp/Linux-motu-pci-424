@@ -69,9 +69,13 @@ Key facts an implementer must keep consistent:
 - **Teardown order** is fixed by `PinnedDrop` on the driver data, then its
   field order: disconnect the ALSA card (`snd_card_disconnect_sync()`, so no
   PCM callback can reach the chip afterwards), quiesce and reset the DSP
-  (ending its DMA and interrupts), free the IRQ, drop the chip with its DMA
-  buffers and BAR mappings, disable the device. The ALSA card itself is
-  devres-managed and freed last. Preserve that order.
+  (ending its DMA and interrupts), free the IRQ and drop the chip it owns
+  (DMA buffers, BAR mappings), free the IRQ vectors, disable the device. The
+  ALSA card itself is devres-managed and freed last. Preserve that order.
+- **Kernel version:** the kernel's Rust API changes with every release; the
+  code follows Linux 7.3's (the IRQ registration borrows the device and the
+  IRQ vectors, the chip is the IRQ handler and holds its BARs directly). The
+  last version for 7.2 is commit `55c5157`.
 - **Locking:** the IRQ handler takes no lock (the Rust `SpinLock` does not
   disable interrupts). It acks RSTSRC and reads an atomic `playing` flag;
   the lock serialises the start/stop, idle-stream and shutdown sequences.

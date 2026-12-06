@@ -107,6 +107,9 @@ The kernel module is Rust. It needs:
   `<sound/core.h>` and `<sound/pcm.h>`, with the flags the kernel uses for its
   own bindings.
 
+The kernel's Rust API changes with every release: the module is written for
+**Linux 7.3**. For a 7.2 kernel, use commit `55c5157`.
+
 `./install.sh` installs bindgen and checks the kernel and the compiler before
 building. The tools need Cargo, and `alsa-lib` for `motu424-ctl`.
 
