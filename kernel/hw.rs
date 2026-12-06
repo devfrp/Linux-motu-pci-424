@@ -24,15 +24,13 @@ use core::ffi::c_void;
 use kernel::{
     bindings,
     device::{Bound, Device},
-    devres::Devres,
     dma::{Coherent, CoherentBox},
     firmware::Firmware,
-    io::{poll::read_poll_timeout, Io as _},
+    io::{poll::read_poll_timeout, Io as _, IoBackend, IoBase, MmioBackend},
     irq::{self, IrqReturn},
     pci,
     prelude::*,
     sync::{
-        aref::ARef,
         atomic::{Acquire, Atomic, Relaxed, Release},
         new_spinlock, SpinLock,
     },
@@ -251,32 +249,34 @@ pub(crate) struct Params {
     pub(crate) idle_stream: bool,
 }
 
-/// The three BARs, assigned to their hardware roles by type and size.
-pub(crate) struct Bars {
-    pub(crate) win_a: Devres<pci::Bar<'static>>,
-    pub(crate) win_b: Devres<pci::Bar<'static>>,
-    pub(crate) port: Devres<pci::Bar<'static>>,
+/// The three BARs, assigned to their hardware roles by type and size. They stay mapped for as
+/// long as the device is bound to the driver (`'a`).
+pub(crate) struct Bars<'a> {
+    pub(crate) win_a: pci::Bar<'a>,
+    pub(crate) win_b: pci::Bar<'a>,
+    pub(crate) port: pci::Bar<'a>,
 }
 
-/// Register access for one operation, borrowed from the [`Bars`] while the device is bound.
+/// Register access for one operation, borrowed from the [`Bars`].
 pub(crate) struct Io<'a> {
     dev: &'a Device<Bound>,
-    win_a: &'a pci::Bar<'static>,
-    win_b: &'a pci::Bar<'static>,
-    port: &'a pci::Bar<'static>,
+    win_a: &'a pci::Bar<'a>,
+    win_b: &'a pci::Bar<'a>,
+    /// Base of the I/O-port BAR mapping (a `pci_iomap()` cookie), at least `PORT_LEN` long.
+    port: usize,
 }
 
 impl<'a> Io<'a> {
-    pub(crate) fn new(bars: &'a Bars, dev: &'a Device<Bound>) -> Result<Self> {
-        let port = bars.port.access(dev)?;
-        if port.maxsize() < PORT_LEN {
+    pub(crate) fn new(bars: &'a Bars<'a>, dev: &'a Device<Bound>) -> Result<Self> {
+        let port = &bars.port;
+        if port.size() < PORT_LEN {
             return Err(ENODEV);
         }
         Ok(Self {
             dev,
-            win_a: bars.win_a.access(dev)?,
-            win_b: bars.win_b.access(dev)?,
-            port,
+            win_a: &bars.win_a,
+            win_b: &bars.win_b,
+            port: MmioBackend::as_ptr(port.as_view()).cast::<u8>().addr(),
         })
     }
 
@@ -336,14 +336,14 @@ impl<'a> Io<'a> {
     // `ioread32()`/`iowrite32()` on the mapping's address. `PORT_LEN` was checked in `new()`.
 
     fn port_wr(&self, off: usize, val: u32) {
-        // SAFETY: `off + 4 <= PORT_LEN <= maxsize()`, so the address is inside the BAR that
-        // `pci_iomap()` mapped, which stays mapped while `self.port` is borrowed.
-        unsafe { bindings::iowrite32(val, (self.port.addr() + off) as *mut c_void) }
+        // SAFETY: `off + 4 <= PORT_LEN <= size()`, so the address is inside the BAR that
+        // `pci_iomap()` mapped, which stays mapped while the `Bars` are borrowed.
+        unsafe { bindings::iowrite32(val, (self.port + off) as *mut c_void) }
     }
 
     fn port_rd(&self, off: usize) -> u32 {
         // SAFETY: as in `port_wr()`.
-        unsafe { bindings::ioread32((self.port.addr() + off) as *const c_void) }
+        unsafe { bindings::ioread32((self.port + off) as *const c_void) }
     }
 }
 
@@ -665,15 +665,13 @@ struct State {
     mixer_idx: u32,
 }
 
-/// The running card, shared by the driver data, the IRQ handler and the ALSA callbacks.
-///
-/// Every reference to a `Chip` is owned by the driver's bound data (directly or through its IRQ
-/// registration), and the ALSA card is disconnected before that data is dropped, so a `Chip`
-/// only ever exists while the PCI device is bound to this driver.
+/// The running card. It is the IRQ handler, owned by the IRQ registration in the driver data,
+/// and the ALSA callbacks reach it through a pointer the card holds; the card is disconnected
+/// before the driver data is dropped.
 #[pin_data]
-pub(crate) struct Chip {
-    dev: ARef<Device>,
-    bars: Bars,
+pub(crate) struct Chip<'a> {
+    dev: &'a Device<Bound>,
+    bars: Bars<'a>,
     published: Published,
     params: Params,
     /// `audio_base`, cleared by [`Chip::shutdown`]: 0 = DSP not running.
@@ -689,10 +687,13 @@ pub(crate) struct Chip {
     alsa: Atomic<*mut c_void>,
 }
 
-impl Chip {
-    pub(crate) fn new(dev: &Device<Bound>, bars: Bars, boot: Boot) -> impl PinInit<Self> {
-        let dev: ARef<Device> = dev.into();
-        pin_init!(Self {
+impl<'a> Chip<'a> {
+    pub(crate) fn new(
+        dev: &'a Device<Bound>,
+        bars: Bars<'a>,
+        boot: Boot,
+    ) -> impl PinInit<Self, Error> + 'a {
+        try_pin_init!(Self {
             dev,
             bars,
             published: boot.published,
@@ -706,13 +707,12 @@ impl Chip {
             }),
             playing: Atomic::new(false),
             alsa: Atomic::new(core::ptr::null_mut()),
-        })
+        }? Error)
     }
 
     /// The bound device.
     pub(crate) fn device(&self) -> &Device<Bound> {
-        // SAFETY: by the type invariant, a `Chip` only exists while the device is bound.
-        unsafe { self.dev.as_bound() }
+        self.dev
     }
 
     fn io(&self) -> Result<Io<'_>> {
@@ -766,7 +766,7 @@ impl Chip {
             return;
         }
 
-        io.awr(ab, AREG_COPY_SRC, buf.dma_handle() as u32);
+        io.awr(ab, AREG_COPY_SRC, buf.dma_address() as u32);
         io.awr(ab, AREG_COPY_DST, dst);
         io.awr(ab, AREG_COPY_LEN, *len as u32);
         io.awr(ab, AREG_COPY_ARM, 1);
@@ -831,7 +831,7 @@ impl Chip {
             io.awr(ab, AREG_XFER_B, 0);
             io.awr(ab, AREG_IRQ_FRAMES, IDLE_IRQ_FRAMES);
             io.awr(ab, AREG_RING_PERIODS, IDLE_PERIODS);
-            io.awr(ab, AREG_RING_BASE, ring.dma_handle() as u32);
+            io.awr(ab, AREG_RING_BASE, ring.dma_address() as u32);
             io.awr(ab, AREG_RING_SIZE, RING_BYTES);
             io.awr(ab, AREG_ENABLE, 1);
             io.wr32(PCI_RSTSRC, RSTSRC_INTRST);
@@ -957,9 +957,9 @@ impl Chip {
 
 /// Interrupt (vendor ISR 0x2bae0): pending = HSR bit 1; ack by writing INTRST to RSTSRC, which
 /// clears the request the DSP raised with INTREQ.
-impl irq::Handler for Chip {
-    fn handle(&self, dev: &Device<Bound>) -> IrqReturn {
-        let Ok(io) = Io::new(&self.bars, dev) else {
+impl irq::Handler for Chip<'_> {
+    fn handle(&self) -> IrqReturn {
+        let Ok(io) = self.io() else {
             return IrqReturn::None;
         };
         if io.port_rd(PORT_HSR) & PORT_IRQ_PENDING == 0 {

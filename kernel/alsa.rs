@@ -17,7 +17,6 @@ use core::{
 };
 
 use kernel::{
-    bindings,
     device::{Bound, Device},
     error::to_result,
     prelude::*,
@@ -81,7 +80,7 @@ pub(crate) fn slot() -> Result<usize> {
 
 /// Lives in `snd_card->private_data`.
 struct CardData {
-    chip: *const Chip,
+    chip: *const Chip<'static>,
     /// The open playback substream, null when closed.
     substream: Atomic<*mut sys::snd_pcm_substream>,
 }
@@ -134,7 +133,7 @@ impl Card {
     /// Creates and registers the card for `chip`, in card slot `slot`, with `irq` as its
     /// sync IRQ. The card is devm-managed: freed with the device, after the driver data, which
     /// calls [`Card::disconnect`] first. `chip` must stay valid until then.
-    pub(crate) fn new(chip: &Chip, model: &CStr, slot: usize, irq: c_int) -> Result<Self> {
+    pub(crate) fn new(chip: &Chip<'_>, model: &CStr, slot: usize, irq: c_int) -> Result<Self> {
         let dev = chip.device();
         let mut card: *mut sys::snd_card = core::ptr::null_mut();
         let mut pcm: *mut sys::snd_pcm = core::ptr::null_mut();
@@ -146,7 +145,9 @@ impl Card {
                 raw_device(dev),
                 params::index.get()[slot],
                 params::id.get()[slot].0.cast(),
-                crate::THIS_MODULE.as_ptr().cast(),
+                <crate::LocalModule as kernel::ModuleMetadata>::THIS_MODULE
+                    .as_ptr()
+                    .cast(),
                 core::mem::size_of::<CardData>(),
                 &mut card,
             )
@@ -157,7 +158,8 @@ impl Card {
         let data = unsafe {
             let data = (*card).private_data.cast::<CardData>();
             data.write(CardData {
-                chip: core::ptr::from_ref(chip),
+                // The lifetime is erased here; `chip()` gives it back as the callback's borrow.
+                chip: core::ptr::from_ref(chip).cast(),
                 substream: Atomic::new(core::ptr::null_mut()),
             });
             if irq >= 0 {
@@ -274,10 +276,10 @@ unsafe fn card_data<'a>(ss: *mut sys::snd_pcm_substream) -> &'a CardData {
 /// # Safety
 ///
 /// As [`card_data`].
-unsafe fn chip<'a>(ss: *mut sys::snd_pcm_substream) -> &'a Chip {
+unsafe fn chip<'a>(ss: *mut sys::snd_pcm_substream) -> &'a Chip<'a> {
     // SAFETY: by the function's safety requirements, and `CardData::chip` outlives the card's
     // callbacks.
-    unsafe { &*card_data(ss).chip }
+    unsafe { &*card_data(ss).chip.cast::<Chip<'a>>() }
 }
 
 unsafe extern "C" fn pcm_open(ss: *mut sys::snd_pcm_substream) -> c_int {
@@ -374,10 +376,4 @@ unsafe extern "C" fn pcm_pointer(ss: *mut sys::snd_pcm_substream) -> sys::snd_pc
     // SAFETY: ALSA calls this with one of our substreams, which has a runtime.
     let (c, rt) = unsafe { (chip(ss), &*(*ss).runtime) };
     c.pointer(rt.dma_addr) as sys::snd_pcm_uframes_t
-}
-
-/// The sync IRQ number for the card: the IRQ of the device's first vector.
-pub(crate) fn irq_of(pdev: *mut bindings::pci_dev) -> c_int {
-    // SAFETY: `pdev` is the bound device, whose IRQ vector was allocated.
-    unsafe { bindings::pci_irq_vector(pdev, 0) }
 }

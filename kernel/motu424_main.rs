@@ -9,9 +9,9 @@
 //!
 //! The MOTU PCI-324/424 is undocumented hardware. The model in `hw.rs` comes from static RE of
 //! the vendor Windows driver MOTUAW.sys and of the card's own DSP program, checked on a real
-//! PCI-424 with the C driver this one was ported from (issue #2; removed after commit 1cb25bb). The board is a TI TMS320C6412 DSP (its PCI
-//! port is the card's PCI interface) plus an FPGA with no config PROM, so the host loads both on
-//! every start. The DSP is the PCI bus master: it moves audio to and from a host ring by itself.
+//! PCI-424 with the C driver this one was ported from (issue #2; removed after commit 1cb25bb).
+//! The board is a TI TMS320C6412 DSP (its PCI port is the card's PCI interface) plus an FPGA with
+//! no config PROM, so the host loads both on every start. The DSP is the PCI bus master: it moves audio to and from a host ring by itself.
 
 use kernel::{
     bindings,
@@ -21,7 +21,6 @@ use kernel::{
     error::to_result,
     irq, pci,
     prelude::*,
-    sync::Arc,
 };
 
 mod alsa;
@@ -61,7 +60,6 @@ const fn motu_id(device: u32) -> pci::DeviceId {
 
 kernel::pci_device_table!(
     PCI_TABLE,
-    MODULE_PCI_TABLE,
     <Motu424Driver as pci::Driver>::IdInfo,
     [
         (motu_id(DEV_PCI324), ()),
@@ -103,7 +101,7 @@ impl Drop for Enabled {
 /// Maps every BAR the card exposes and assigns them their roles from their types and sizes: the
 /// I/O BAR is the HPI register set, the 8 MB MMIO BAR is window A (DSP peripherals), the 4 MB
 /// one window B (DSP memory). All three are required.
-fn map_bars(pdev: &pci::Device<Core<'_>>) -> Result<Bars> {
+fn map_bars<'a>(pdev: &'a pci::Device<Core<'_>>) -> Result<Bars<'a>> {
     let (mut port, mut win_a, mut win_b) = (None, None, None);
 
     for i in 0..bindings::PCI_STD_NUM_BARS {
@@ -128,7 +126,7 @@ fn map_bars(pdev: &pci::Device<Core<'_>>) -> Result<Bars> {
         let bar = pdev
             .iomap_region(i, NAME)
             .inspect_err(|e| dev_err!(pdev, "cannot request/map BAR{}: {}\n", i, e.to_errno()))?;
-        *slot = Some(bar.into_devres()?);
+        *slot = Some(bar);
     }
 
     match (port, win_a, win_b) {
@@ -144,28 +142,30 @@ fn map_bars(pdev: &pci::Device<Core<'_>>) -> Result<Bars> {
 ///
 /// Teardown order matters and is fixed by `PinnedDrop` and then the field order: disconnect the
 /// ALSA card (no more PCM callbacks), quiesce and reset the DSP (no more DMA or interrupts), free
-/// the IRQ, drop the chip with its DMA buffers, disable the device. The BAR mappings and the ALSA
-/// card are devres resources, released after this.
+/// the IRQ and drop the chip it owns (its DMA buffers and BAR mappings), free the IRQ vectors,
+/// disable the device. The ALSA card is a devres resource, freed after this.
 #[pin_data(PinnedDrop)]
-struct Motu424 {
+struct Motu424<'bound> {
     card: alsa::Card,
+    /// The IRQ registration owns the chip, which is its handler.
     #[pin]
-    irq: irq::Registration<Arc<Chip>>,
-    chip: Arc<Chip>,
+    irq: irq::Registration<'bound, Chip<'bound>>,
+    /// Borrowed by `irq` for `'bound`: declared after it, so dropped after it.
+    _vectors: KBox<pci::IrqVectorRegistration<'bound>>,
     _enabled: Enabled,
 }
 
 #[pinned_drop]
-impl PinnedDrop for Motu424 {
+impl PinnedDrop for Motu424<'_> {
     fn drop(self: Pin<&mut Self>) {
         self.card.disconnect();
-        self.chip.shutdown();
+        self.irq.handler().shutdown();
     }
 }
 
 /// Mixer handover and idle stream, which make the DSP read host memory, then the ALSA card.
 /// Runs once the IRQ is registered; on failure the DSP is quiesced before the IRQ goes away.
-fn start(chip: &Chip, model: &CStr, slot: usize, irq: i32) -> Result<alsa::Card> {
+fn start(chip: &Chip<'_>, model: &CStr, slot: usize, irq: i32) -> Result<alsa::Card> {
     chip.relock();
     chip.idle_start();
     alsa::Card::new(chip, model, slot, irq).inspect_err(|_| chip.shutdown())
@@ -175,13 +175,13 @@ struct Motu424Driver;
 
 impl pci::Driver for Motu424Driver {
     type IdInfo = ();
-    type Data<'bound> = Motu424;
+    type Data<'bound> = Motu424<'bound>;
 
     const ID_TABLE: pci::IdTable<Self::IdInfo> = &PCI_TABLE;
 
     fn probe<'bound>(
         pdev: &'bound pci::Device<Core<'_>>,
-        _info: &'bound Self::IdInfo,
+        _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         pin_init::pin_init_scope(move || {
             let slot = alsa::slot()?;
@@ -207,7 +207,7 @@ impl pci::Driver for Motu424Driver {
             unsafe { dma::Device::dma_set_mask_and_coherent(pdev, DmaMask::new::<32>())? };
 
             // Load the FPGA and DSP program; PINTA# stays masked until a stream.
-            let dev: &Device<Bound> = pdev.as_ref();
+            let dev: &'bound Device<Bound> = pdev.as_ref();
             let p = hw::Params {
                 frame_bytes: params::frame_bytes.get(),
                 period_bytes: params::period_bytes.get(),
@@ -216,23 +216,31 @@ impl pci::Driver for Motu424Driver {
                 idle_stream: params::idle_stream.get(),
             };
             let boot = hw::boot(&Io::new(&bars, dev)?, p)?;
-            let chip = Arc::pin_init(Chip::new(dev, bars, boot), GFP_KERNEL)?;
 
             // The DSP is the PCI bus master: it fetches audio from the host ring. Enabled only
             // now that it has been reset and reloaded, so a DSP left running by a warm reboot
             // cannot reach stale host addresses.
             pdev.set_master();
 
-            let vector = *pdev
-                .alloc_irq_vectors(1, 1, pci::IrqTypes::all())
-                .inspect_err(|_| dev_err!(pdev, "cannot allocate an IRQ vector\n"))?
-                .start();
-            let sync_irq = alsa::irq_of(raw_pci(pdev));
+            let vectors = KBox::new(
+                pdev.alloc_irq_vectors(1, 1, pci::IrqTypes::all())
+                    .inspect_err(|_| dev_err!(pdev, "cannot allocate an IRQ vector\n"))?,
+                GFP_KERNEL,
+            )?;
+            // SAFETY: the registration lives in a heap allocation that does not move when the
+            // box does, and `Motu424` drops `_vectors` only after `irq`, the only borrower.
+            let vectors_ref: &'bound pci::IrqVectorRegistration<'bound> =
+                unsafe { &*core::ptr::from_ref(&*vectors) };
+            let request: irq::IrqRequest<'bound> = vectors_ref.index(0)?.into();
+            let sync_irq = request.irq() as i32;
 
             Ok(try_pin_init!(Motu424 {
-                irq <- pdev.request_irq(vector, irq::Flags::SHARED, NAME, Ok::<_, Error>(chip.clone())),
-                card: start(&chip, model, slot, sync_irq)?,
-                chip,
+                // SAFETY: the registration is pinned in the driver data and never leaked.
+                irq <- unsafe {
+                    irq::Registration::new(request, irq::Flags::SHARED, NAME, Chip::new(dev, bars, boot))
+                },
+                card: start(irq.handler(), model, slot, sync_irq)?,
+                _vectors: vectors,
                 _enabled: enabled,
             }? Error))
         })
